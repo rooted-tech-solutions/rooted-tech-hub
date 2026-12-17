@@ -4,6 +4,7 @@ import { fmtMoney } from "./quotes/lineItems";
 import { computeLifecycle } from "./clients/lifecycle";
 import { computeNextStep, daysUntil, type NextStep } from "./clients/nextStep";
 import { daysPastDue, effectiveInvoiceStatus } from "./invoices/status";
+import { fmtPingTime, keepAliveStatus, SUPABASE_PAUSE_AFTER_DAYS, type KeepAliveRow } from "@/lib/keepAlive";
 
 /*
  * The dashboard answers one question: what should I do today?
@@ -160,14 +161,19 @@ export default async function DashboardPage() {
     supabase.from("scope_of_work").select("id, client_id, status").eq("user_id", user.id).order("created_at", { ascending: false }) as unknown as Promise<{ data: SowRow[] | null }>,
     supabase.from("inquiries").select("id", { count: "exact", head: true }).eq("status", "new"),
   ]);
-  // Timeline (migration 010). Missing table → empty list, nothing else changes.
-  const { data: recentRaw } = await supabase
-    .from("events")
-    .select("id, client_id, kind, summary, actor, created_at, clients(name, company)")
-    .eq("user_id", user.id)
-    .order("created_at", { ascending: false })
-    .limit(8);
+  // Timeline (migration 010) and keep-alive (migration 012). A missing table
+  // reads as no rows: an empty timeline, and "tracking not started".
+  const [{ data: recentRaw }, { data: keepAliveRow }] = await Promise.all([
+    supabase
+      .from("events")
+      .select("id, client_id, kind, summary, actor, created_at, clients(name, company)")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false })
+      .limit(8),
+    supabase.from("keep_alive").select("last_ping_at, tracking_since").eq("id", 1).maybeSingle(),
+  ]);
   const recent = (recentRaw ?? []) as unknown as EventRow[];
+  const keepAlive = keepAliveStatus((keepAliveRow as KeepAliveRow | null) ?? null);
 
   const clients = clientsRes.data ?? [];
   const quotes = quotesRes.data ?? [];
@@ -218,7 +224,9 @@ export default async function DashboardPage() {
     const d = daysUntil(c.renewal_date);
     return d !== null && d < 0;
   });
-  const attentionCount = overdueInvoices.length + unsignedContracts.length + renewingSoon.length + overdueRenewals.length;
+  const keepAliveLate = keepAlive.state === "late";
+  const attentionCount =
+    overdueInvoices.length + unsignedContracts.length + renewingSoon.length + overdueRenewals.length + (keepAliveLate ? 1 : 0);
   const hasAttention = attentionCount > 0;
 
   return (
@@ -319,6 +327,20 @@ export default async function DashboardPage() {
               </div>
             )}
             <div className="space-y-4">
+              {keepAlive.state === "late" && (
+                <AttentionList tone="red" title="Database keep-alive">
+                  <div className="px-5 py-3">
+                    <p className="flex items-center justify-between gap-3 text-sm font-medium text-brand-dark">
+                      {keepAlive.lastPingAt ? `Last ping ${fmtPingTime(keepAlive.lastPingAt)}` : `No ping since ${fmtPingTime(keepAlive.since)}`}
+                      <span className="flex-shrink-0 text-xs font-medium text-red-600">{keepAlive.days}d</span>
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      Supabase pauses the free project after {SUPABASE_PAUSE_AFTER_DAYS} days without activity. Check Vercel → Schedules → Cron
+                      Jobs.
+                    </p>
+                  </div>
+                </AttentionList>
+              )}
               {overdueRenewals.length > 0 && (
                 <AttentionList tone="red" title="Renewal overdue">
                   {overdueRenewals.map((c) => (
@@ -413,6 +435,15 @@ export default async function DashboardPage() {
               </Link>
             </div>
           </div>
+
+          {!keepAliveLate && (
+            <p className="flex items-center gap-2 text-xs text-gray-400">
+              <span className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${keepAlive.state === "ok" ? "bg-brand-mid" : "bg-gray-300"}`} />
+              {keepAlive.state === "ok" && `Database keep-alive · last ping ${fmtPingTime(keepAlive.lastPingAt)}`}
+              {keepAlive.state === "waiting" && "Database keep-alive · waiting for the first daily ping"}
+              {keepAlive.state === "untracked" && "Database keep-alive · run migration 012 in Supabase to start tracking"}
+            </p>
+          )}
         </div>
       </div>
     </div>
